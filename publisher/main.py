@@ -32,6 +32,8 @@ IG_TOKEN = os.environ.get("IG_TOKEN", "")
 TH_TOKEN = os.environ.get("THREADS_TOKEN", "")
 HANDLE = os.environ.get("HANDLE") or "@holodna.holova"
 AUTO_REPLY = os.environ.get("AUTO_REPLY", "0") == "1"
+TG_TOKEN = os.environ.get("TG_TOKEN", "")
+TG_CHAT_ID = os.environ.get("TG_CHAT_ID", "").strip()
 
 S = requests.Session()
 
@@ -242,9 +244,11 @@ def publish_due():
                 props["Посилання"] = {"url": link}
             update(page["id"], props)
             print(f"✓ {platform}: {title} → {link}")
+            tg_send(f"✅ Опубліковано в {platform}: {title}\n{link or ''}")
         except Exception as e:
             print(f"✗ {platform}: {title}: {e}")
             set_status(page["id"], "Помилка", str(e))
+            tg_send(f"⚠️ Не вдалося опублікувати в {platform}: {title}\n{str(e)[:500]}")
 
 
 # ---------- 2. Коментарі ----------
@@ -361,6 +365,133 @@ def update_stats(posts):
             update(post["id"], props)
 
 
+# ---------- 5. Telegram: перевірка і схвалення ----------
+
+def tg(method, **data):
+    r = S.post(f"https://api.telegram.org/bot{TG_TOKEN}/{method}", json=data, timeout=60)
+    j = r.json()
+    if not j.get("ok"):
+        raise RuntimeError(f"Telegram {method}: {j.get('description')}")
+    return j["result"]
+
+
+def tg_on():
+    return bool(TG_TOKEN and TG_CHAT_ID)
+
+
+def tg_send(text, buttons=None, reply_to=None):
+    if not tg_on():
+        return None
+    data = {"chat_id": TG_CHAT_ID, "text": text[:4000], "disable_web_page_preview": True}
+    if buttons:
+        data["reply_markup"] = {"inline_keyboard": buttons}
+    if reply_to:
+        data["reply_to_message_id"] = reply_to
+    try:
+        return tg("sendMessage", **data)
+    except Exception as e:
+        print(f"✗ Telegram: {e}")
+        return None
+
+
+def when_of(page):
+    d = (page["properties"]["Дата публікації"].get("date") or {}).get("start")
+    if not d:
+        return "без дати"
+    try:
+        t = dt.datetime.fromisoformat(d.replace("Z", "+00:00"))
+        if t.tzinfo:
+            t = t.astimezone(dt.timezone(dt.timedelta(hours=2)))
+        return t.strftime("%d.%m %H:%M")
+    except Exception:
+        return d
+
+
+def send_posts_for_review():
+    pages = query(CONTENT_DB, {"and": [
+        {"property": "Статус", "select": {"equals": "На перевірці"}},
+        {"property": "TG", "checkbox": {"equals": False}},
+    ]}, sorts=[{"property": "Дата публікації", "direction": "ascending"}])
+    for page in pages:
+        try:
+            urls = ensure_media(page)
+            if urls:
+                media = [{"type": "photo", "media": u} for u in urls[:10]]
+                tg("sendMediaGroup", chat_id=TG_CHAT_ID, media=media)
+            head = f"📝 {select_of(page, 'Платформа')} · {select_of(page, 'Формат') or 'Текст'} · {when_of(page)}"
+            text = f"{head}\n«{text_of(page, 'Назва')}»\n\n{text_of(page, 'Текст')}"
+            text += "\n\n✏️ Щоб змінити текст — дай відповідь (reply) на це повідомлення новим текстом."
+            pid = page["id"].replace("-", "")
+            msg = tg_send(text, [[{"text": "✅ Публікувати", "callback_data": f"ap{pid}"},
+                                  {"text": "❌ Відхилити", "callback_data": f"rp{pid}"}]])
+            if msg:
+                update(page["id"], {"TG": {"checkbox": True}, "TG msg": {"number": msg["message_id"]}})
+        except Exception as e:
+            print(f"✗ TG пост {text_of(page, 'Назва')}: {e}")
+
+
+def send_replies_for_review():
+    pages = query(COMMENTS_DB, {"and": [
+        {"property": "Статус", "select": {"equals": "Відповідь готова"}},
+        {"property": "TG", "checkbox": {"equals": False}},
+    ]})
+    for p in pages:
+        pid = p["id"].replace("-", "")
+        text = (f"💬 {select_of(p, 'Платформа')} · @{text_of(p, 'Автор')}:\n«{text_of(p, 'Коментар')}»\n\n"
+                f"Моя відповідь:\n{text_of(p, 'Відповідь')}\n\n✏️ Щоб змінити — дай відповідь (reply) на це повідомлення.")
+        msg = tg_send(text, [[{"text": "✅ Відповісти", "callback_data": f"ac{pid}"},
+                              {"text": "❌ Пропустити", "callback_data": f"rc{pid}"}]])
+        if msg:
+            update(p["id"], {"TG": {"checkbox": True}, "TG msg": {"number": msg["message_id"]}})
+
+
+def process_updates():
+    updates = tg("getUpdates", timeout=0, allowed_updates=["message", "callback_query"])
+    if not updates:
+        return
+    for u in updates:
+        try:
+            if "callback_query" in u:
+                q = u["callback_query"]
+                if str(q["message"]["chat"]["id"]) != TG_CHAT_ID:
+                    continue
+                data = q.get("data", "")
+                action, kind, pid = data[0], data[1], data[2:]
+                if kind == "p":
+                    status = "Готово" if action == "a" else "Відхилено"
+                else:
+                    status = "Схвалено" if action == "a" else "Пропущено"
+                update(pid, {"Статус": {"select": {"name": status}}})
+                label = {"Готово": "✅ Схвалено — вийде за розкладом", "Відхилено": "❌ Відхилено",
+                         "Схвалено": "✅ Відповідь піде найближчим запуском", "Пропущено": "❌ Пропущено"}[status]
+                try:
+                    tg("editMessageReplyMarkup", chat_id=TG_CHAT_ID, message_id=q["message"]["message_id"],
+                       reply_markup={"inline_keyboard": [[{"text": label, "callback_data": "x"}]]})
+                    tg("answerCallbackQuery", callback_query_id=q["id"], text=label)
+                except Exception:
+                    pass
+            elif "message" in u:
+                m = u["message"]
+                if str(m["chat"]["id"]) != TG_CHAT_ID or not m.get("text"):
+                    continue
+                ref = (m.get("reply_to_message") or {}).get("message_id")
+                if not ref:
+                    continue
+                flt = {"property": "TG msg", "number": {"equals": ref}}
+                posts = query(CONTENT_DB, flt)
+                if posts:
+                    update(posts[0]["id"], {"Текст": {"rich_text": rich(m["text"])}})
+                    tg_send("✏️ Текст оновлено. Тепер натисни «✅ Публікувати» під постом.", reply_to=ref)
+                    continue
+                comments = query(COMMENTS_DB, flt)
+                if comments:
+                    update(comments[0]["id"], {"Відповідь": {"rich_text": rich(m["text"])}})
+                    tg_send("✏️ Відповідь оновлено. Тепер натисни «✅ Відповісти».", reply_to=ref)
+        except Exception as e:
+            print(f"✗ TG оновлення: {e}")
+    tg("getUpdates", offset=updates[-1]["update_id"] + 1, timeout=0)  # позначити як прочитані
+
+
 # ---------- запуск ----------
 
 def whoami():
@@ -370,6 +501,14 @@ def whoami():
         print("Threads:", th_me())
     db = notion("GET", f"/databases/{CONTENT_DB}")
     print("Notion:", "".join(t["plain_text"] for t in db["title"]), "— доступ є")
+    if TG_TOKEN:
+        print("Telegram-бот:", tg("getMe").get("username"))
+        for u in tg("getUpdates", timeout=0):
+            chat = (u.get("message") or {}).get("chat")
+            if chat:
+                print(f"  чат: {chat.get('first_name', '')} @{chat.get('username', '')} → TG_CHAT_ID = {chat['id']}")
+        if TG_CHAT_ID:
+            tg_send("👋 Бот «Холодної голови» підключено. Сюди приходитимуть пости й відповіді на перевірку.")
 
 
 def preview():
@@ -390,11 +529,19 @@ def main():
         sys.exit("Немає NOTION_TOKEN")
     if mode == "whoami":
         return whoami()
+    if tg_on():
+        try:
+            process_updates()
+        except Exception as e:
+            print(f"✗ Telegram оновлення: {e}")
     publish_due()
     posts = recent_posts(14)
     sync_comments(posts)
     send_replies()
     update_stats(posts)
+    if tg_on():
+        send_posts_for_review()
+        send_replies_for_review()
     print("Готово:", dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds"))
 
 
