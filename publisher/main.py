@@ -1,0 +1,402 @@
+"""Бот-публікатор «Холодна голова».
+
+Кожен запуск:
+1. Публікує пости з Notion «Контент-план», у яких Статус = Готово і настав час.
+2. Збирає нові коментарі з Instagram і Threads у Notion «Коментарі».
+3. Публікує схвалені відповіді на коментарі.
+4. Оновлює статистику опублікованих постів.
+
+Запуск: python publisher/main.py          — звичайний цикл
+        python publisher/main.py whoami   — перевірити токени
+        python publisher/main.py preview  — намалювати тестові слайди в ./preview
+"""
+import datetime as dt
+import json
+import os
+import sys
+import time
+
+import requests
+
+from render import render_slides
+
+NOTION = "https://api.notion.com/v1"
+NOTION_VERSION = "2022-06-28"
+IG = "https://graph.instagram.com/v22.0"
+TH = "https://graph.threads.net/v1.0"
+
+CONTENT_DB = os.environ.get("CONTENT_DB") or "439ee293adf281d4826bcf8bff00a428"
+COMMENTS_DB = os.environ.get("COMMENTS_DB") or "439ee293adf281b18346dcb038fbe93d"
+NOTION_TOKEN = os.environ.get("NOTION_TOKEN", "")
+IG_TOKEN = os.environ.get("IG_TOKEN", "")
+TH_TOKEN = os.environ.get("THREADS_TOKEN", "")
+HANDLE = os.environ.get("HANDLE") or "@holodna.holova"
+AUTO_REPLY = os.environ.get("AUTO_REPLY", "0") == "1"
+
+S = requests.Session()
+
+
+# ---------- Notion ----------
+
+def notion(method, path, **kw):
+    r = S.request(method, NOTION + path, timeout=60, headers={
+        "Authorization": f"Bearer {NOTION_TOKEN}", "Notion-Version": NOTION_VERSION}, **kw)
+    if r.status_code >= 400:
+        raise RuntimeError(f"Notion {r.status_code}: {r.text[:400]}")
+    return r.json()
+
+
+def query(db, flt, sorts=None):
+    out, cursor = [], None
+    while True:
+        body = {"filter": flt, "page_size": 100}
+        if sorts:
+            body["sorts"] = sorts
+        if cursor:
+            body["start_cursor"] = cursor
+        j = notion("POST", f"/databases/{db}/query", json=body)
+        out += j["results"]
+        if not j.get("has_more"):
+            return out
+        cursor = j["next_cursor"]
+
+
+def text_of(page, name):
+    v = page["properties"].get(name) or {}
+    arr = v.get("title") or v.get("rich_text") or []
+    return "".join(t["plain_text"] for t in arr)
+
+
+def select_of(page, name):
+    s = (page["properties"].get(name) or {}).get("select")
+    return s["name"] if s else ""
+
+
+def rich(s):
+    s = s or ""
+    return [{"type": "text", "text": {"content": s[i:i + 2000]}} for i in range(0, len(s), 2000)]
+
+
+def update(pid, props):
+    notion("PATCH", f"/pages/{pid}", json={"properties": props})
+
+
+def set_status(pid, status, error=None):
+    props = {"Статус": {"select": {"name": status}}}
+    if error is not None:
+        props["Помилка"] = {"rich_text": rich(error[:1900])}
+    update(pid, props)
+
+
+def notion_upload(name, data):
+    j = notion("POST", "/file_uploads", json={"filename": name, "content_type": "image/jpeg"})
+    r = S.post(f"{NOTION}/file_uploads/{j['id']}/send", timeout=120,
+               headers={"Authorization": f"Bearer {NOTION_TOKEN}", "Notion-Version": NOTION_VERSION},
+               files={"file": (name, data, "image/jpeg")})
+    if r.status_code >= 400:
+        raise RuntimeError(f"Notion upload {r.status_code}: {r.text[:300]}")
+    return j["id"]
+
+
+# ---------- Meta API ----------
+
+def graph(method, url, token, **params):
+    params["access_token"] = token
+    if method == "GET":
+        r = S.get(url, params=params, timeout=60)
+    else:
+        r = S.post(url, data=params, timeout=60)
+    try:
+        j = r.json()
+    except ValueError:
+        j = {"raw": r.text[:300]}
+    if r.status_code >= 400 or "error" in j:
+        err = j.get("error", j)
+        raise RuntimeError(f"{url.split('/')[2]} {r.status_code}: {json.dumps(err, ensure_ascii=False)[:500]}")
+    return j
+
+
+def wait_ready(base, cid, token, field):
+    for _ in range(40):
+        st = graph("GET", f"{base}/{cid}", token, fields=field).get(field)
+        if st in ("FINISHED", "PUBLISHED"):
+            return
+        if st in ("ERROR", "EXPIRED"):
+            raise RuntimeError(f"Контейнер {cid} має статус {st}")
+        time.sleep(4)
+    raise RuntimeError(f"Контейнер {cid} не підготувався вчасно")
+
+
+_cache = {}
+
+
+def ig_me():
+    if "ig" not in _cache:
+        _cache["ig"] = graph("GET", f"{IG}/me", IG_TOKEN, fields="user_id,username")
+    return _cache["ig"]
+
+
+def th_me():
+    if "th" not in _cache:
+        _cache["th"] = graph("GET", f"{TH}/me", TH_TOKEN, fields="id,username")
+    return _cache["th"]
+
+
+def publish_instagram(caption, urls):
+    if not urls:
+        raise RuntimeError("Для Instagram потрібна хоча б одна картинка (заповни «Слайди» або «Медіа»)")
+    me = os.environ.get("IG_USER_ID") or ig_me()["user_id"]
+    if len(urls) == 1:
+        cid = graph("POST", f"{IG}/{me}/media", IG_TOKEN, image_url=urls[0], caption=caption)["id"]
+    else:
+        kids = [graph("POST", f"{IG}/{me}/media", IG_TOKEN, image_url=u, is_carousel_item="true")["id"]
+                for u in urls[:10]]
+        for k in kids:
+            wait_ready(IG, k, IG_TOKEN, "status_code")
+        cid = graph("POST", f"{IG}/{me}/media", IG_TOKEN, media_type="CAROUSEL",
+                    children=",".join(kids), caption=caption)["id"]
+    wait_ready(IG, cid, IG_TOKEN, "status_code")
+    mid = graph("POST", f"{IG}/{me}/media_publish", IG_TOKEN, creation_id=cid)["id"]
+    link = graph("GET", f"{IG}/{mid}", IG_TOKEN, fields="permalink").get("permalink")
+    return mid, link
+
+
+def publish_threads(text, urls, topic=""):
+    if len(text) > 500:
+        raise RuntimeError(f"Текст має {len(text)} символів, а Threads дозволяє максимум 500")
+    extra = {"topic_tag": topic} if topic else {}
+    if not urls:
+        cid = graph("POST", f"{TH}/me/threads", TH_TOKEN, media_type="TEXT", text=text, **extra)["id"]
+    elif len(urls) == 1:
+        cid = graph("POST", f"{TH}/me/threads", TH_TOKEN, media_type="IMAGE", image_url=urls[0],
+                    text=text, **extra)["id"]
+    else:
+        kids = [graph("POST", f"{TH}/me/threads", TH_TOKEN, media_type="IMAGE", image_url=u,
+                      is_carousel_item="true")["id"] for u in urls[:20]]
+        for k in kids:
+            wait_ready(TH, k, TH_TOKEN, "status")
+        cid = graph("POST", f"{TH}/me/threads", TH_TOKEN, media_type="CAROUSEL",
+                    children=",".join(kids), text=text, **extra)["id"]
+    wait_ready(TH, cid, TH_TOKEN, "status")
+    mid = graph("POST", f"{TH}/me/threads_publish", TH_TOKEN, creation_id=cid)["id"]
+    link = graph("GET", f"{TH}/{mid}", TH_TOKEN, fields="permalink").get("permalink")
+    return mid, link
+
+
+# ---------- 1. Пости ----------
+
+def media_urls(page):
+    out = []
+    for f in page["properties"]["Медіа"]["files"]:
+        out.append(f["file"]["url"] if f["type"] == "file" else f["external"]["url"])
+    return out
+
+
+def ensure_media(page):
+    fmt = select_of(page, "Формат") or "Текст"
+    if fmt == "Текст":
+        return []
+    if not page["properties"]["Медіа"]["files"]:
+        slides = text_of(page, "Слайди")
+        if not slides.strip():
+            raise RuntimeError("Немає ні картинок у «Медіа», ні тексту в «Слайди»")
+        jpgs = render_slides(slides, HANDLE)
+        if fmt == "Фото":
+            jpgs = jpgs[:1]
+        files = []
+        for i, data in enumerate(jpgs, 1):
+            fid = notion_upload(f"slide{i}.jpg", data)
+            files.append({"type": "file_upload", "file_upload": {"id": fid}, "name": f"slide{i}.jpg"})
+        update(page["id"], {"Медіа": {"files": files}})
+    page = notion("GET", f"/pages/{page['id']}")  # свіжі підписані посилання на файли
+    urls = media_urls(page)
+    return urls[:1] if fmt == "Фото" else urls
+
+
+def publish_due():
+    now = dt.datetime.now(dt.timezone.utc).isoformat()
+    pages = query(CONTENT_DB, {"and": [
+        {"property": "Статус", "select": {"equals": "Готово"}},
+        {"property": "Дата публікації", "date": {"on_or_before": now}},
+    ]}, sorts=[{"property": "Дата публікації", "direction": "ascending"}])
+    for page in pages:
+        title = text_of(page, "Назва")
+        platform = select_of(page, "Платформа")
+        try:
+            set_status(page["id"], "Публікується")
+            urls = ensure_media(page)
+            text = text_of(page, "Текст")
+            if platform == "Instagram":
+                if not IG_TOKEN:
+                    raise RuntimeError("Немає IG_TOKEN")
+                mid, link = publish_instagram(text, urls)
+            elif platform == "Threads":
+                if not TH_TOKEN:
+                    raise RuntimeError("Немає THREADS_TOKEN")
+                mid, link = publish_threads(text, urls, text_of(page, "Тема спільноти").strip())
+            else:
+                raise RuntimeError("Не вибрано платформу")
+            props = {"Статус": {"select": {"name": "Опубліковано"}},
+                     "Media ID": {"rich_text": rich(mid)}, "Помилка": {"rich_text": []}}
+            if link:
+                props["Посилання"] = {"url": link}
+            update(page["id"], props)
+            print(f"✓ {platform}: {title} → {link}")
+        except Exception as e:
+            print(f"✗ {platform}: {title}: {e}")
+            set_status(page["id"], "Помилка", str(e))
+
+
+# ---------- 2. Коментарі ----------
+
+def iso(ts):
+    try:
+        return dt.datetime.strptime(ts, "%Y-%m-%dT%H:%M:%S%z").isoformat()
+    except Exception:
+        return dt.datetime.now(dt.timezone.utc).isoformat()
+
+
+def recent_posts(days):
+    since = (dt.datetime.now(dt.timezone.utc) - dt.timedelta(days=days)).date().isoformat()
+    return query(CONTENT_DB, {"and": [
+        {"property": "Статус", "select": {"equals": "Опубліковано"}},
+        {"property": "Дата публікації", "date": {"on_or_after": since}},
+    ]})
+
+
+def sync_comments(posts):
+    since = (dt.datetime.now(dt.timezone.utc) - dt.timedelta(days=40)).date().isoformat()
+    known = {text_of(p, "Comment ID") for p in query(COMMENTS_DB, {"property": "Дата", "date": {"on_or_after": since}})}
+    added = 0
+    for post in posts:
+        mid = text_of(post, "Media ID").strip()
+        platform = select_of(post, "Платформа")
+        if not mid:
+            continue
+        try:
+            if platform == "Instagram" and IG_TOKEN:
+                own = ig_me().get("username")
+                items = graph("GET", f"{IG}/{mid}/comments", IG_TOKEN, fields="id,text,username,timestamp").get("data", [])
+            elif platform == "Threads" and TH_TOKEN:
+                own = th_me().get("username")
+                items = graph("GET", f"{TH}/{mid}/replies", TH_TOKEN, fields="id,text,username,timestamp").get("data", [])
+            else:
+                continue
+        except Exception as e:
+            print(f"✗ коментарі {platform} {mid}: {e}")
+            continue
+        for c in items:
+            if c["id"] in known or c.get("username") == own or not c.get("text"):
+                continue
+            notion("POST", "/pages", json={"parent": {"database_id": COMMENTS_DB}, "properties": {
+                "Коментар": {"title": rich(c["text"][:1900])},
+                "Платформа": {"select": {"name": platform}},
+                "Автор": {"rich_text": rich(c.get("username", ""))},
+                "Comment ID": {"rich_text": rich(c["id"])},
+                "Пост": {"rich_text": rich(mid)},
+                "Статус": {"select": {"name": "Нова"}},
+                "Дата": {"date": {"start": iso(c.get("timestamp", ""))}},
+            }})
+            known.add(c["id"])
+            added += 1
+    if added:
+        print(f"+ нових коментарів: {added}")
+
+
+# ---------- 3. Відповіді ----------
+
+def send_replies():
+    statuses = ["Схвалено"] + (["Відповідь готова"] if AUTO_REPLY else [])
+    pages = query(COMMENTS_DB, {"or": [{"property": "Статус", "select": {"equals": s}} for s in statuses]})
+    for p in pages:
+        reply = text_of(p, "Відповідь").strip()
+        cid = text_of(p, "Comment ID").strip()
+        platform = select_of(p, "Платформа")
+        if not reply or not cid:
+            continue
+        try:
+            if platform == "Instagram":
+                graph("POST", f"{IG}/{cid}/replies", IG_TOKEN, message=reply)
+            else:
+                c = graph("POST", f"{TH}/me/threads", TH_TOKEN, media_type="TEXT", text=reply[:500],
+                          reply_to_id=cid)["id"]
+                wait_ready(TH, c, TH_TOKEN, "status")
+                graph("POST", f"{TH}/me/threads_publish", TH_TOKEN, creation_id=c)
+            update(p["id"], {"Статус": {"select": {"name": "Опубліковано"}}})
+            print(f"↩ відповідь у {platform}")
+        except Exception as e:
+            print(f"✗ відповідь {platform}: {e}")
+            update(p["id"], {"Статус": {"select": {"name": "Помилка"}}})
+
+
+# ---------- 4. Статистика ----------
+
+def metrics(items):
+    return {m["name"]: (m.get("values") or [{}])[0].get("value", (m.get("total_value") or {}).get("value", 0))
+            for m in items}
+
+
+def update_stats(posts):
+    for post in posts:
+        mid = text_of(post, "Media ID").strip()
+        platform = select_of(post, "Платформа")
+        if not mid:
+            continue
+        try:
+            if platform == "Instagram" and IG_TOKEN:
+                m = metrics(graph("GET", f"{IG}/{mid}/insights", IG_TOKEN, metric="reach,likes,comments,saved")["data"])
+                new = {"Охоплення": m.get("reach"), "Лайки": m.get("likes"),
+                       "Коментарі": m.get("comments"), "Збереження": m.get("saved")}
+            elif platform == "Threads" and TH_TOKEN:
+                m = metrics(graph("GET", f"{TH}/{mid}/insights", TH_TOKEN, metric="views,likes,replies")["data"])
+                new = {"Охоплення": m.get("views"), "Лайки": m.get("likes"), "Коментарі": m.get("replies")}
+            else:
+                continue
+        except Exception as e:
+            print(f"✗ статистика {platform} {mid}: {e}")
+            continue
+        props = {k: {"number": v} for k, v in new.items()
+                 if v is not None and post["properties"][k]["number"] != v}
+        if props:
+            update(post["id"], props)
+
+
+# ---------- запуск ----------
+
+def whoami():
+    if IG_TOKEN:
+        print("Instagram:", ig_me())
+    if TH_TOKEN:
+        print("Threads:", th_me())
+    db = notion("GET", f"/databases/{CONTENT_DB}")
+    print("Notion:", "".join(t["plain_text"] for t in db["title"]), "— доступ є")
+
+
+def preview():
+    os.makedirs("preview", exist_ok=True)
+    sample = ("Пасивного доходу не існує.\nЄ відкладена праця.\n---\nКвартира в оренду?\n"
+              "Спочатку — роки накопичень.\n---\nПитання до вас\nЯкий «пасивний» дохід пробували ви?")
+    for i, b in enumerate(render_slides(sample, HANDLE), 1):
+        with open(f"preview/slide{i}.jpg", "wb") as f:
+            f.write(b)
+    print("Слайди збережено в ./preview")
+
+
+def main():
+    mode = (sys.argv[1] if len(sys.argv) > 1 else "run").strip() or "run"
+    if mode == "preview":
+        return preview()
+    if not NOTION_TOKEN:
+        sys.exit("Немає NOTION_TOKEN")
+    if mode == "whoami":
+        return whoami()
+    publish_due()
+    posts = recent_posts(14)
+    sync_comments(posts)
+    send_replies()
+    update_stats(posts)
+    print("Готово:", dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds"))
+
+
+if __name__ == "__main__":
+    main()
