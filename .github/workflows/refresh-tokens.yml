@@ -1,0 +1,28 @@
+name: refresh-tokens
+
+# Токени Meta живуть 60 днів. Двічі на місяць оновлюємо їх і перезаписуємо секрети.
+on:
+  schedule:
+    - cron: "0 3 1,15 * *"
+  workflow_dispatch:
+
+jobs:
+  refresh:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Оновити токени
+        env:
+          GH_TOKEN: ${{ secrets.GH_PAT }}
+          IG_TOKEN: ${{ secrets.IG_TOKEN }}
+          THREADS_TOKEN: ${{ secrets.THREADS_TOKEN }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -e
+          if [ -n "$IG_TOKEN" ]; then
+            NEW=$(curl -sf "https://graph.instagram.com/refresh_access_token?grant_type=ig_refresh_token&access_token=$IG_TOKEN" | jq -r '.access_token // empty')
+            if [ -n "$NEW" ]; then echo "::add-mask::$NEW"; gh secret set IG_TOKEN --repo "$REPO" --body "$NEW"; echo "Instagram: оновлено"; else echo "Instagram: не вдалося" && exit 1; fi
+          fi
+          if [ -n "$THREADS_TOKEN" ]; then
+            NEW=$(curl -sf "https://graph.threads.net/refresh_access_token?grant_type=th_refresh_token&access_token=$THREADS_TOKEN" | jq -r '.access_token // empty')
+            if [ -n "$NEW" ]; then echo "::add-mask::$NEW"; gh secret set THREADS_TOKEN --repo "$REPO" --body "$NEW"; echo "Threads: оновлено"; else echo "Threads: не вдалося" && exit 1; fi
+          fi
