@@ -228,9 +228,10 @@ def publish_due():
             set_status(page["id"], "Публікується")
             urls = ensure_media(page)
             text = text_of(page, "Текст")
+            if platform == "Instagram" and not IG_TOKEN:
+                manual_instagram(page, text, urls, title)
+                continue
             if platform == "Instagram":
-                if not IG_TOKEN:
-                    raise RuntimeError("Немає IG_TOKEN")
                 mid, link = publish_instagram(text, urls)
             elif platform == "Threads":
                 if not TH_TOKEN:
@@ -407,6 +408,21 @@ def when_of(page):
         return d
 
 
+def manual_instagram(page, text, urls, title):
+    """Без IG_TOKEN: надсилаємо готові слайди й підпис у Telegram, людина викладає сама."""
+    if not tg_on():
+        raise RuntimeError("Немає IG_TOKEN і не налаштований Telegram для ручної публікації")
+    if urls:
+        tg("sendMediaGroup", chat_id=TG_CHAT_ID, media=[{"type": "photo", "media": u} for u in urls[:10]])
+    pid = page["id"].replace("-", "")
+    tg_send(f"📸 Час викласти в Instagram: «{title}»\n\n"
+            f"1. Збережи картинки вище (по порядку).\n2. Скопіюй підпис з наступного повідомлення.\n"
+            f"3. Опублікуй і натисни «✅ Виклав».")
+    tg_send(text or "(без підпису)", [[{"text": "✅ Виклав", "callback_data": f"am{pid}"}]])
+    # статус «Публікується», щоб не надсилати повторно; «Опубліковано» — після кнопки
+    print(f"📸 Instagram вручну: {title}")
+
+
 def send_posts_for_review():
     pages = query(CONTENT_DB, {"and": [
         {"property": "Статус", "select": {"equals": "На перевірці"}},
@@ -457,6 +473,15 @@ def process_updates():
                     continue
                 data = q.get("data", "")
                 action, kind, pid = data[0], data[1], data[2:]
+                if kind == "m":
+                    update(pid, {"Статус": {"select": {"name": "Опубліковано"}}})
+                    try:
+                        tg("editMessageReplyMarkup", chat_id=TG_CHAT_ID, message_id=q["message"]["message_id"],
+                           reply_markup={"inline_keyboard": [[{"text": "✅ Опубліковано", "callback_data": "x"}]]})
+                        tg("answerCallbackQuery", callback_query_id=q["id"], text="Записав як опубліковане")
+                    except Exception:
+                        pass
+                    continue
                 if kind == "p":
                     status = "Готово" if action == "a" else "Відхилено"
                 else:
