@@ -594,10 +594,19 @@ def main():
         except Exception as e:
             print(f"✗ автосхвалення: {e}")
     publish_due()
-    posts = recent_posts(14)
-    sync_comments(posts)
     send_replies()
-    update_stats(posts)
+    # Коментарі й статистика — не частіше ніж раз на 20 хв (цикл крутиться кожні 2 хв).
+    mark = os.path.join(os.environ.get("RUNNER_TEMP", "/tmp"), "hg_last_heavy")
+    try:
+        last = float(open(mark).read())
+    except Exception:
+        last = 0
+    if time.time() - last >= 20 * 60:
+        posts = recent_posts(14)
+        sync_comments(posts)
+        update_stats(posts)
+        with open(mark, "w") as f:
+            f.write(str(time.time()))
     if tg_on():
         send_posts_for_review()
         send_replies_for_review()
