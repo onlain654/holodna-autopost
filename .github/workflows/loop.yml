@@ -1,0 +1,53 @@
+name: loop
+
+# Бот працює без зовнішніх сервісів: один запуск живе ~5 год 45 хв
+# і кожні 2 хвилини проходить повний цикл (Telegram, публікації, коментарі).
+# Наприкінці він сам запускає наступний. Щогодинний розклад — запаска,
+# якщо ланцюжок колись обірветься (зайві запуски просто чекають у черзі).
+on:
+  schedule:
+    - cron: "7 * * * *"
+  workflow_dispatch:
+
+concurrency:
+  group: loop
+  cancel-in-progress: false
+
+permissions:
+  actions: write
+  contents: read
+
+jobs:
+  loop:
+    runs-on: ubuntu-latest
+    timeout-minutes: 355
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - run: pip install -r requirements.txt
+      - name: Цикл кожні 2 хвилини
+        env:
+          NOTION_TOKEN: ${{ secrets.NOTION_TOKEN }}
+          IG_TOKEN: ${{ secrets.IG_TOKEN }}
+          THREADS_TOKEN: ${{ secrets.THREADS_TOKEN }}
+          IG_USER_ID: ${{ secrets.IG_USER_ID }}
+          TG_TOKEN: ${{ secrets.TG_TOKEN }}
+          TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
+          AUTO_REPLY: ${{ vars.AUTO_REPLY }}
+          HANDLE: ${{ vars.HANDLE }}
+        run: |
+          END=$(( $(date +%s) + 340*60 ))
+          while [ "$(date +%s)" -lt "$END" ]; do
+            START=$(date +%s)
+            timeout 600 python publisher/main.py run || echo "цикл завершився з помилкою, йдемо далі"
+            SLEEP=$(( 120 - ($(date +%s) - START) ))
+            [ "$SLEEP" -gt 0 ] && sleep "$SLEEP"
+          done
+      - name: Запустити наступний
+        if: always()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh workflow run loop.yml --repo "${{ github.repository }}" --ref main

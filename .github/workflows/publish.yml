@@ -1,8 +1,7 @@
 name: publish
 
+# Регулярну роботу тепер виконує loop.yml. Цей — для ручних перевірок (whoami).
 on:
-  schedule:
-    - cron: "*/30 * * * *"
   workflow_dispatch:
     inputs:
       mode:
