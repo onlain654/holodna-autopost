@@ -34,6 +34,8 @@ HANDLE = os.environ.get("HANDLE") or "@holodna.holova"
 AUTO_REPLY = os.environ.get("AUTO_REPLY", "0") == "1"
 TG_TOKEN = os.environ.get("TG_TOKEN", "")
 TG_CHAT_ID = os.environ.get("TG_CHAT_ID", "").strip()
+AUTO_APPROVE_MIN = int(os.environ.get("AUTO_APPROVE_MIN") or 20)   # 0 = вимкнено
+REVIEW_AHEAD_H = int(os.environ.get("REVIEW_AHEAD_H") or 36)      # на перевірку йдуть пости найближчих N годин
 
 S = requests.Session()
 
@@ -423,10 +425,35 @@ def manual_instagram(page, text, urls, title):
     print(f"📸 Instagram вручну: {title}")
 
 
+def auto_approve():
+    """Пости, на які не відповіли AUTO_APPROVE_MIN хвилин, схвалюються автоматично."""
+    if AUTO_APPROVE_MIN <= 0:
+        return
+    border = (dt.datetime.now(dt.timezone.utc) - dt.timedelta(minutes=AUTO_APPROVE_MIN)).isoformat()
+    pages = query(CONTENT_DB, {"and": [
+        {"property": "Статус", "select": {"equals": "На перевірці"}},
+        {"property": "TG", "checkbox": {"equals": True}},
+        {"property": "Надіслано в TG", "date": {"on_or_before": border}},
+    ]})
+    for p in pages:
+        update(p["id"], {"Статус": {"select": {"name": "Готово"}}})
+        msg_id = p["properties"]["TG msg"]["number"]
+        if msg_id:
+            try:
+                tg("editMessageReplyMarkup", chat_id=TG_CHAT_ID, message_id=int(msg_id),
+                   reply_markup={"inline_keyboard": [[{"text": f"⏱ Автосхвалено ({AUTO_APPROVE_MIN} хв без відповіді)",
+                                                        "callback_data": "x"}]]})
+            except Exception:
+                pass
+        print(f"⏱ автосхвалено: {text_of(p, 'Назва')}")
+
+
 def send_posts_for_review():
+    ahead = (dt.datetime.now(dt.timezone.utc) + dt.timedelta(hours=REVIEW_AHEAD_H)).isoformat()
     pages = query(CONTENT_DB, {"and": [
         {"property": "Статус", "select": {"equals": "На перевірці"}},
         {"property": "TG", "checkbox": {"equals": False}},
+        {"property": "Дата публікації", "date": {"on_or_before": ahead}},
     ]}, sorts=[{"property": "Дата публікації", "direction": "ascending"}])
     for page in pages:
         try:
@@ -437,11 +464,14 @@ def send_posts_for_review():
             head = f"📝 {select_of(page, 'Платформа')} · {select_of(page, 'Формат') or 'Текст'} · {when_of(page)}"
             text = f"{head}\n«{text_of(page, 'Назва')}»\n\n{text_of(page, 'Текст')}"
             text += "\n\n✏️ Щоб змінити текст — дай відповідь (reply) на це повідомлення новим текстом."
+            if AUTO_APPROVE_MIN > 0:
+                text += f"\n⏱ Без відповіді {AUTO_APPROVE_MIN} хв — схвалю сам."
             pid = page["id"].replace("-", "")
             msg = tg_send(text, [[{"text": "✅ Публікувати", "callback_data": f"ap{pid}"},
                                   {"text": "❌ Відхилити", "callback_data": f"rp{pid}"}]])
             if msg:
-                update(page["id"], {"TG": {"checkbox": True}, "TG msg": {"number": msg["message_id"]}})
+                update(page["id"], {"TG": {"checkbox": True}, "TG msg": {"number": msg["message_id"]},
+                                    "Надіслано в TG": {"date": {"start": dt.datetime.now(dt.timezone.utc).isoformat()}}})
         except Exception as e:
             print(f"✗ TG пост {text_of(page, 'Назва')}: {e}")
 
@@ -559,6 +589,10 @@ def main():
             process_updates()
         except Exception as e:
             print(f"✗ Telegram оновлення: {e}")
+        try:
+            auto_approve()
+        except Exception as e:
+            print(f"✗ автосхвалення: {e}")
     publish_due()
     posts = recent_posts(14)
     sync_comments(posts)
