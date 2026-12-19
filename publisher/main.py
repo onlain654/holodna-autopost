@@ -34,6 +34,8 @@ HANDLE = os.environ.get("HANDLE") or "@holodna.holova"
 AUTO_REPLY = os.environ.get("AUTO_REPLY", "0") == "1"
 TG_TOKEN = os.environ.get("TG_TOKEN", "")
 TG_CHAT_ID = os.environ.get("TG_CHAT_ID", "").strip()
+TG_CHANNEL = os.environ.get("TG_CHANNEL", "").strip()              # @канал для новин (бот — адмін каналу)
+NEWS_STALE_H = int(os.environ.get("NEWS_STALE_H") or 3)            # новина, що запізнилась на N годин, не виходить
 AUTO_APPROVE_MIN = int(os.environ.get("AUTO_APPROVE_MIN") or 20)   # 0 = вимкнено
 REVIEW_AHEAD_H = int(os.environ.get("REVIEW_AHEAD_H") or 36)      # на перевірку йдуть пости найближчих N годин
 
@@ -226,6 +228,12 @@ def publish_due():
     for page in pages:
         title = text_of(page, "Назва")
         platform = select_of(page, "Платформа")
+        if platform == "Telegram":
+            if not (TG_TOKEN and TG_CHANNEL):
+                continue  # канал ще не налаштований — новина чекає
+            if news_stale(page):
+                set_status(page["id"], "Відхилено", f"Новина запізнилась більше ніж на {NEWS_STALE_H} год — не опублікована")
+                continue
         try:
             set_status(page["id"], "Публікується")
             urls = ensure_media(page)
@@ -239,6 +247,8 @@ def publish_due():
                 if not TH_TOKEN:
                     raise RuntimeError("Немає THREADS_TOKEN")
                 mid, link = publish_threads(text, urls, text_of(page, "Тема спільноти").strip())
+            elif platform == "Telegram":
+                mid, link = publish_telegram(text, urls)
             else:
                 raise RuntimeError("Не вибрано платформу")
             props = {"Статус": {"select": {"name": "Опубліковано"}},
@@ -247,11 +257,40 @@ def publish_due():
                 props["Посилання"] = {"url": link}
             update(page["id"], props)
             print(f"✓ {platform}: {title} → {link}")
-            tg_send(f"✅ Опубліковано в {platform}: {title}\n{link or ''}")
+            if platform != "Telegram":  # новин багато — про кожну не сповіщаємо
+                tg_send(f"✅ Опубліковано в {platform}: {title}\n{link or ''}")
         except Exception as e:
             print(f"✗ {platform}: {title}: {e}")
             set_status(page["id"], "Помилка", str(e))
             tg_send(f"⚠️ Не вдалося опублікувати в {platform}: {title}\n{str(e)[:500]}")
+
+
+def news_stale(page):
+    d = (page["properties"]["Дата публікації"].get("date") or {}).get("start")
+    try:
+        t = dt.datetime.fromisoformat(d.replace("Z", "+00:00"))
+        if not t.tzinfo:
+            t = t.replace(tzinfo=dt.timezone.utc)
+    except Exception:
+        return False
+    return dt.datetime.now(dt.timezone.utc) - t > dt.timedelta(hours=NEWS_STALE_H)
+
+
+def publish_telegram(text, urls):
+    """Новина в Telegram-канал: звичайний текст, прев'ю першого посилання (джерела) увімкнене."""
+    if not text.strip():
+        raise RuntimeError("Порожній текст")
+    if urls:
+        if len(text) > 1024:
+            raise RuntimeError(f"Підпис до фото має {len(text)} символів, а Telegram дозволяє 1024")
+        m = tg("sendPhoto", chat_id=TG_CHANNEL, photo=urls[0], caption=text)
+    else:
+        if len(text) > 4096:
+            raise RuntimeError(f"Текст має {len(text)} символів, а Telegram дозволяє 4096")
+        m = tg("sendMessage", chat_id=TG_CHANNEL, text=text)
+    ch = m.get("chat") or {}
+    link = f"https://t.me/{ch['username']}/{m['message_id']}" if ch.get("username") else None
+    return str(m["message_id"]), link
 
 
 # ---------- 2. Коментарі ----------
@@ -268,6 +307,7 @@ def recent_posts(days):
     return query(CONTENT_DB, {"and": [
         {"property": "Статус", "select": {"equals": "Опубліковано"}},
         {"property": "Дата публікації", "date": {"on_or_after": since}},
+        {"property": "Платформа", "select": {"does_not_equal": "Telegram"}},
     ]})
 
 
