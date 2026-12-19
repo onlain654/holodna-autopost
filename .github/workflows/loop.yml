@@ -36,6 +36,7 @@ jobs:
           IG_USER_ID: ${{ secrets.IG_USER_ID }}
           TG_TOKEN: ${{ secrets.TG_TOKEN }}
           TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
+          TG_CHANNEL: ${{ vars.TG_CHANNEL }}
           AUTO_REPLY: ${{ vars.AUTO_REPLY }}
           HANDLE: ${{ vars.HANDLE }}
         run: |
